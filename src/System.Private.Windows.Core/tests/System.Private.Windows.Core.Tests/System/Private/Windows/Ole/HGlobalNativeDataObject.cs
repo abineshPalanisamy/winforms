@@ -10,11 +10,13 @@ internal unsafe class HGlobalNativeDataObject : NativeDataObjectMock
 {
     private readonly Stream _stream;
     private readonly ushort _format;
+    private readonly int _lindex;
 
-    public HGlobalNativeDataObject(Stream stream, ushort format)
+    public HGlobalNativeDataObject(Stream stream, ushort format, int lindex = -1)
     {
         _stream = stream;
         _format = format;
+        _lindex = lindex;
     }
 
     public override HRESULT QueryGetData(FORMATETC* pformatetc)
@@ -34,12 +36,12 @@ internal unsafe class HGlobalNativeDataObject : NativeDataObjectMock
             return HRESULT.DV_E_DVASPECT;
         }
 
-        if (pformatetc->lindex != -1)
+        if (pformatetc->lindex != _lindex)
         {
             return HRESULT.DV_E_LINDEX;
         }
 
-        if (pformatetc->tymed != (uint)TYMED.TYMED_HGLOBAL)
+        if (((TYMED)pformatetc->tymed & TYMED.TYMED_HGLOBAL) == 0)
         {
             return HRESULT.DV_E_TYMED;
         }

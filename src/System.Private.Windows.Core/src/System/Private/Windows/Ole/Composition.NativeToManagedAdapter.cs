@@ -34,22 +34,10 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
         private const string FileContentsFormat = "FileContents";
 
         private static bool IsFileContentsFormat(string format)
-            => string.Equals(format, FileContentsFormat, StringComparison.Ordinal);
+            => string.Equals(format, FileContentsFormat, StringComparison.OrdinalIgnoreCase);
 
-        private static bool IsFormatAvailable(
-            Com.IDataObject* dataObject,
-            string format)
-        {
-            Com.FORMATETC formatEtc = new()
-            {
-                cfFormat = (ushort)DataFormatsCore<TDataFormat>.GetOrAddFormat(format).Id,
-                dwAspect = (uint)Com.DVASPECT.DVASPECT_CONTENT,
-                lindex = -1,
-                tymed = (uint)AllowedTymeds
-            };
-
-            return dataObject->QueryGetData(formatEtc) == HRESULT.S_OK;
-        }
+        private static int GetFormatIndex(string format)
+            => IsFileContentsFormat(format) ? 0 : -1;
 
         public NativeToManagedAdapter(Com.IDataObject* dataObject)
         {
@@ -401,14 +389,6 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
                     // Lastly check to see if the data is an IStream.
                     result = TryGetIStreamData(dataObject, in request, out data);
                 }
-
-                if (!result
-                    && !doNotContinue
-                    && IsFileContentsFormat(request.Format)
-                    && IsFormatAvailable(dataObject, request.Format))
-                {
-                    result = TryGetFileContentsFromFileDrop(dataObject, out data);
-                }
             }
             catch (Exception e) when (!e.IsCriticalException())
             {
@@ -418,70 +398,6 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
             }
 
             return result;
-        }
-
-        private static bool TryGetFileContentsFromFileDrop<T>(
-            Com.IDataObject* dataObject,
-            [NotNullWhen(true)] out T? data)
-        {
-            data = default;
-
-            if (!typeof(T).IsAssignableFrom(typeof(MemoryStream)))
-            {
-                return false;
-            }
-
-            DataRequest fileDropRequest = new()
-            {
-                Format = DataFormatNames.FileDrop,
-                AutoConvert = false,
-                Resolver = null,
-                TypedRequest = false
-            };
-
-            if (!TryGetHGLOBALData(
-                dataObject,
-                in fileDropRequest,
-                out bool doNotContinue,
-                out string[]? files)
-                || doNotContinue
-                || files is null
-                || files.Length == 0
-                || string.IsNullOrEmpty(files[0]))
-            {
-                return false;
-            }
-
-            MemoryStream? stream = null;
-
-            try
-            {
-                using FileStream fileStream = new(
-                    files[0],
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-
-                stream = fileStream.CanSeek && fileStream.Length <= int.MaxValue
-                    ? new MemoryStream((int)fileStream.Length)
-                    : new MemoryStream();
-
-                fileStream.CopyTo(stream);
-                stream.Position = 0;
-
-                data = (T)(object)stream;
-                stream = null;
-                return true;
-            }
-            catch (Exception ex) when (!ex.IsCriticalException())
-            {
-                Debug.WriteLine(ex.ToString());
-                return false;
-            }
-            finally
-            {
-                stream?.Dispose();
-            }
         }
 
         private static bool TryGetHGLOBALData<T>(
@@ -497,11 +413,11 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
             {
                 cfFormat = (ushort)DataFormatsCore<TDataFormat>.GetOrAddFormat(request.Format).Id,
                 dwAspect = (uint)Com.DVASPECT.DVASPECT_CONTENT,
-                lindex = -1,
+                lindex = GetFormatIndex(request.Format),
                 tymed = (uint)Com.TYMED.TYMED_HGLOBAL
             };
 
-            if (dataObject->QueryGetData(formatetc).Failed)
+            if (formatetc.lindex == -1 && dataObject->QueryGetData(formatetc).Failed)
             {
                 return false;
             }
@@ -562,12 +478,12 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
             {
                 cfFormat = (ushort)DataFormatsCore<TDataFormat>.GetOrAddFormat(request.Format).Id,
                 dwAspect = (uint)Com.DVASPECT.DVASPECT_CONTENT,
-                lindex = -1,
+                lindex = GetFormatIndex(request.Format),
                 tymed = (uint)Com.TYMED.TYMED_ISTREAM
             };
 
-            // Limit the # of exceptions we may throw below.
-            if (dataObject->QueryGetData(formatEtc).Failed
+            // Explorer's clipboard proxy can reject indexed QueryGetData even when GetData succeeds.
+            if ((formatEtc.lindex == -1 && dataObject->QueryGetData(formatEtc).Failed)
                 || dataObject->GetData(formatEtc, out Com.STGMEDIUM medium).Failed)
             {
                 return false;
@@ -857,12 +773,19 @@ internal unsafe partial class Composition<TOleServices, TNrbfSerializer, TDataFo
             {
                 cfFormat = (ushort)(DataFormatsCore<TDataFormat>.GetOrAddFormat(format).Id),
                 dwAspect = (uint)Com.DVASPECT.DVASPECT_CONTENT,
-                lindex = -1,
+                lindex = GetFormatIndex(format),
                 tymed = (uint)AllowedTymeds
             };
 
             using var nativeDataObject = _nativeDataObject.GetInterface();
             HRESULT hr = nativeDataObject.Value->QueryGetData(formatEtc);
+
+            if (hr != HRESULT.S_OK && formatEtc.lindex != -1)
+            {
+                // The clipboard proxy can advertise FileContents only in an unindexed query.
+                formatEtc.lindex = -1;
+                hr = nativeDataObject.Value->QueryGetData(formatEtc);
+            }
 
             // APIs will return S_FALSE, which is "success"
             return hr == HRESULT.S_OK;

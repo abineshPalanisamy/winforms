@@ -14,14 +14,21 @@ internal unsafe class IStreamNativeDataObject : NativeDataObjectMock
 {
     private readonly Stream _stream;
     private readonly ushort _format;
+    private readonly int _lindex;
+    private readonly int _queryIndex;
 
-    public IStreamNativeDataObject(Stream stream, ushort format)
+    public IStreamNativeDataObject(Stream stream, ushort format, int lindex = -1, int? queryIndex = null)
     {
         _stream = stream;
         _format = format;
+        _lindex = lindex;
+        _queryIndex = queryIndex ?? lindex;
     }
 
     public override HRESULT QueryGetData(FORMATETC* pformatetc)
+        => ValidateFormat(pformatetc, _queryIndex);
+
+    private HRESULT ValidateFormat(FORMATETC* pformatetc, int expectedIndex)
     {
         if (pformatetc is null)
         {
@@ -38,12 +45,12 @@ internal unsafe class IStreamNativeDataObject : NativeDataObjectMock
             return HRESULT.DV_E_DVASPECT;
         }
 
-        if (pformatetc->lindex != -1)
+        if (pformatetc->lindex != expectedIndex)
         {
             return HRESULT.DV_E_LINDEX;
         }
 
-        if (pformatetc->tymed != (uint)TYMED.TYMED_ISTREAM)
+        if (((TYMED)pformatetc->tymed & TYMED.TYMED_ISTREAM) == 0)
         {
             return HRESULT.DV_E_TYMED;
         }
@@ -53,7 +60,7 @@ internal unsafe class IStreamNativeDataObject : NativeDataObjectMock
 
     public override HRESULT GetData(FORMATETC* pformatetcIn, STGMEDIUM* pmedium)
     {
-        HRESULT result = QueryGetData(pformatetcIn);
+        HRESULT result = ValidateFormat(pformatetcIn, _lindex);
         if (result.Failed)
         {
             return result;

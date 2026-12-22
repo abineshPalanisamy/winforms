@@ -115,6 +115,48 @@ public unsafe class NativeToManagedAdapterTests
         data.Should().Be(rtf);
     }
 
+    [Fact]
+    public void GetData_FileContents_UsesFirstFileIndexForHGlobal()
+    {
+        MemoryStream stream = new([0xBE, 0xAD]);
+        ushort format = (ushort)DataFormats.GetOrAddFormat("FileContents").Id;
+        using HGlobalNativeDataObject dataObject = new(stream, format, lindex: 0);
+
+        var composition = Composition.Create(ComHelpers.GetComPointer<IDataObject>(dataObject));
+        object? data = composition.GetData("FileContents");
+
+        data.Should().BeOfType<MemoryStream>().Which.ToArray().Should().Equal(0xBE, 0xAD);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void GetData_FileContents_UsesFirstFileIndexForIStream(int queryIndex)
+    {
+        MemoryStream stream = new([0xCA, 0xFE]);
+        ushort format = (ushort)DataFormats.GetOrAddFormat("FileContents").Id;
+        using IStreamNativeDataObject dataObject = new(stream, format, lindex: 0, queryIndex: queryIndex);
+
+        var composition = Composition.Create(ComHelpers.GetComPointer<IDataObject>(dataObject));
+        object? data = composition.GetData("FileContents");
+
+        data.Should().BeOfType<MemoryStream>().Which.ToArray().Should().Equal(0xCA, 0xFE);
+        composition.GetDataPresent("FileContents", autoConvert: false).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("FileContents")]
+    [InlineData("filecontents")]
+    public void GetDataPresent_FileContents_UsesFirstFileIndex(string formatName)
+    {
+        ushort format = (ushort)DataFormats.GetOrAddFormat("FileContents").Id;
+        using HGlobalNativeDataObject dataObject = new(new MemoryStream(), format, lindex: 0);
+
+        var composition = Composition.Create(ComHelpers.GetComPointer<IDataObject>(dataObject));
+
+        composition.GetDataPresent(formatName, autoConvert: false).Should().BeTrue();
+    }
+
 #if NET
     [Fact]
     public void GetData_CustomType_BinaryFormattedJson_AsSerializationRecord()
