@@ -18,6 +18,9 @@ internal partial class PropertyGridToolStripButton : ToolStripButton
         _selectItemEnabled = selectItemEnabled;
     }
 
+    internal bool IsOwnedBy(PropertyGrid propertyGrid)
+        => _owningPropertyGrid == propertyGrid;
+
     protected override AccessibleObject CreateAccessibilityInstance()
         => new PropertyGridToolStripButtonAccessibleObject(this);
 

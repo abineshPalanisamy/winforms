@@ -4624,6 +4624,45 @@ public partial class PropertyGridTests
         Assert.True(separatorIndex < secondIndex);
     }
 
+    [WinFormsFact]
+    public void PropertyGrid_SetupToolbar_DoesNotRemoveCustomToolStripButton_OnSystemColorsChanged()
+    {
+        using TestPropertyGrid propertyGrid = new();
+        ToolStrip toolStrip = GetPropertyGridToolStrip(propertyGrid);
+        using ToolStripButton customButton = new("Custom");
+        toolStrip.Items.Add(customButton);
+
+        int customRemovals = 0;
+        toolStrip.ItemRemoved += (_, e) =>
+        {
+            if (ReferenceEquals(e.Item, customButton))
+            {
+                customRemovals++;
+            }
+        };
+
+        propertyGrid.RaiseSystemColorsChanged();
+
+        Assert.Same(toolStrip, customButton.Owner);
+        Assert.Equal(0, customRemovals);
+    }
+
+    [WinFormsFact]
+    public void PropertyGrid_SetupToolbar_RemovesObsoleteTabButtonAndKeepsCustomButton()
+    {
+        using TestPropertyGrid propertyGrid = new();
+        ToolStrip toolStrip = GetPropertyGridToolStrip(propertyGrid);
+        propertyGrid.PropertyTabs.AddTabType(typeof(TestPropertyTab));
+        ToolStripItem tabButton = Assert.Single(toolStrip.Items.Cast<ToolStripItem>(), item => item.ToolTipText == "TestTabName");
+        using ToolStripButton customButton = new("Custom");
+        toolStrip.Items.Add(customButton);
+
+        propertyGrid.PropertyTabs.RemoveTabType(typeof(TestPropertyTab));
+
+        Assert.DoesNotContain(tabButton, toolStrip.Items.Cast<ToolStripItem>());
+        Assert.Same(customButton, toolStrip.Items[^1]);
+    }
+
     private sealed class TestPropertyGrid : PropertyGrid
     {
         public void RaiseSystemColorsChanged()

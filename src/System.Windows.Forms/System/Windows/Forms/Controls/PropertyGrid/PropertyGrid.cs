@@ -3882,58 +3882,42 @@ public partial class PropertyGrid : ContainerControl, IComPropertyBrowser, IProp
     }
 
     private bool IsPropertyGridOwnedToolStripItem(ToolStripItem item)
+        => item == _separator1 || item == _separator2
+            || (item is PropertyGridToolStripButton button && button.IsOwnedBy(this));
+
+    private void ReplaceOwnedToolStripItems(List<ToolStripItem> buttons)
     {
-        if (item == _separator1 || item == _separator2 || item == _viewPropertyPagesButton)
-        {
-            return true;
-        }
+        ToolStripItemCollection items = _toolStrip.Items;
+        ToolStripItem[] previousItems = new ToolStripItem[items.Count];
+        items.CopyTo(previousItems, 0);
 
-        if (_viewSortButtons is not null && Array.IndexOf(_viewSortButtons, item) >= 0)
+        for (int i = previousItems.Length - 1; i >= 0; i--)
         {
-            return true;
-        }
-
-        foreach (TabInfo tabInfo in _tabs)
-        {
-            if (tabInfo.Button == item)
+            if (IsPropertyGridOwnedToolStripItem(previousItems[i]))
             {
-                return true;
+                items.Remove(previousItems[i]);
             }
         }
 
-        return false;
-    }
-
-    private List<(ToolStripItem Item, int Index)> DetachExternalToolStripItems()
-    {
-        List<(ToolStripItem Item, int Index)> externalItems = [];
-
-        for (int i = _toolStrip.Items.Count - 1; i >= 0; i--)
+        // Fill the slots before custom items without changing their ownership.
+        int nextButton = 0;
+        for (int i = 0; i < previousItems.Length && nextButton < buttons.Count; i++)
         {
-            ToolStripItem item = _toolStrip.Items[i];
-
+            ToolStripItem item = previousItems[i];
             if (!IsPropertyGridOwnedToolStripItem(item))
             {
-                externalItems.Add((item, i));
-                _toolStrip.Items.RemoveAt(i);
+                int index = items.IndexOf(item);
+                while (index >= 0 && index < i && nextButton < buttons.Count)
+                {
+                    items.Insert(index, buttons[nextButton++]);
+                    index = items.IndexOf(item);
+                }
             }
         }
 
-        externalItems.Reverse();
-        return externalItems;
-    }
-
-    private void RestoreExternalToolStripItems(List<(ToolStripItem Item, int Index)> externalItems)
-    {
-        foreach ((ToolStripItem item, int index) in externalItems)
+        for (; nextButton < buttons.Count; nextButton++)
         {
-            if (item.IsDisposed)
-            {
-                continue;
-            }
-
-            int insertIndex = Math.Min(index, _toolStrip.Items.Count);
-            _toolStrip.Items.Insert(insertIndex, item);
+            items.Add(buttons[nextButton]);
         }
     }
 
@@ -3954,8 +3938,6 @@ public partial class PropertyGrid : ContainerControl, IComPropertyBrowser, IProp
 
         using FreezePaintScope _ = new(this);
 
-        List<(ToolStripItem Item, int Index)> externalItems = DetachExternalToolStripItems();
-
         if (_normalButtonImages is null || fullRebuild)
         {
             _normalButtonImages?.Dispose();
@@ -3974,7 +3956,7 @@ public partial class PropertyGrid : ContainerControl, IComPropertyBrowser, IProp
         int i;
 
         // We manage the buttons as a separate list so the toolbar doesn't flash.
-        List<ToolStripItem> buttonList = fullRebuild ? new() : new(_toolStrip.Items.OfType<ToolStripItem>());
+        List<ToolStripItem> buttonList = [];
 
         // Setup the view type buttons. We only need to do this once.
         if (_viewSortButtons is null || fullRebuild)
@@ -4027,17 +4009,10 @@ public partial class PropertyGrid : ContainerControl, IComPropertyBrowser, IProp
         }
         else
         {
-            // Clear all the items from the toolStrip and image list after the first two.
-            int count = buttonList.Count;
+            // Retain the first two built-in items and their images.
+            buttonList.AddRange(_toolStrip.Items.Cast<ToolStripItem>().Where(IsPropertyGridOwnedToolStripItem).Take(2));
 
-            if (count > 2)
-            {
-                buttonList.RemoveRange(2, count - 2);
-            }
-
-            count = _normalButtonImages.Images.Count;
-
-            for (i = count - 1; i >= 2; i--)
+            for (i = _normalButtonImages.Images.Count - 1; i >= 2; i--)
             {
                 _normalButtonImages.Images.RemoveAt(i);
                 _largeButtonImages?.Images.RemoveAt(i);
@@ -4106,14 +4081,7 @@ public partial class PropertyGrid : ContainerControl, IComPropertyBrowser, IProp
 
         using (SuspendLayoutScope scope = new(_toolStrip))
         {
-            _toolStrip.Items.Clear();
-
-            for (int j = 0; j < buttonList.Count; j++)
-            {
-                _toolStrip.Items.Add(buttonList[j]);
-            }
-
-            RestoreExternalToolStripItems(externalItems);
+            ReplaceOwnedToolStripItems(buttonList);
         }
 
         if (_tabsDirty)
