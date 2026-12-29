@@ -39,6 +39,71 @@ public class ListViewTests : ControlTestBase
         });
     }
 
+    [WinFormsFact]
+    public async Task ListView_OwnerDraw_ClickBlankSpace_RepaintsDeselectedRowAsync()
+    {
+        await RunTestAsync(async (form, listView) =>
+        {
+            listView.View = View.Details;
+            listView.BorderStyle = BorderStyle.None;
+            listView.OwnerDraw = true;
+            listView.FullRowSelect = true;
+            listView.GridLines = true;
+            listView.Columns.Add("Item", 100);
+            listView.Columns.Add("Description", 200);
+            ListViewItem item = listView.Items.Add("Item 1");
+            item.SubItems.Add("First item");
+            ListViewItem secondItem = listView.Items.Add("Item 2");
+            secondItem.SubItems.Add("Second item");
+            ListViewItemStates? selectedDrawState = null;
+            List<ListViewItemStates> deselectedDrawStates = [];
+            bool rowWasSelected = false;
+            listView.DrawColumnHeader += (_, e) => e.DrawDefault = true;
+            listView.DrawSubItem += (_, e) =>
+            {
+                if (e.Item == item && e.ColumnIndex == 1)
+                {
+                    if (item.Selected)
+                    {
+                        rowWasSelected = true;
+                        selectedDrawState = e.ItemState;
+                    }
+                    else if (rowWasSelected)
+                    {
+                        deselectedDrawStates.Add(e.ItemState);
+                    }
+                }
+
+                Brush brush = (e.ItemState & ListViewItemStates.Selected) != 0
+                    ? Brushes.Orange
+                    : Brushes.LightBlue;
+                e.Graphics.FillRectangle(brush, e.Bounds);
+            };
+
+            Point rowPoint = GetCenter(item.SubItems[1].Bounds);
+            Point blankPoint = new(rowPoint.X, (secondItem.Bounds.Bottom + listView.ClientSize.Height) / 2);
+            Assert.Same(item, listView.HitTest(rowPoint).Item);
+            Assert.Null(listView.HitTest(blankPoint).Item);
+
+            await MoveMouseAsync(form, listView.PointToScreen(rowPoint));
+            await InputSimulator.SendAsync(form, input => input.Mouse.LeftButtonClick());
+            Assert.Same(item, Assert.Single(listView.SelectedItems));
+            Assert.NotNull(selectedDrawState);
+            Assert.True((selectedDrawState.Value & ListViewItemStates.Selected) != 0);
+
+            TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
+            await MoveMouseAsync(form, listView.PointToScreen(blankPoint));
+            await InputSimulator.SendAsync(form, input => input.Mouse.LeftButtonClick());
+            Assert.Empty(listView.SelectedItems);
+            Assert.NotEmpty(deselectedDrawStates);
+            Assert.All(deselectedDrawStates, state => Assert.False(state.HasFlag(ListViewItemStates.Selected)));
+
+            using Bitmap bitmap = new(listView.Width, listView.Height);
+            listView.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+            Assert.Equal(Color.LightBlue.ToArgb(), bitmap.GetPixel(rowPoint.X, rowPoint.Y).ToArgb());
+        });
+    }
+
     [ActiveIssue("https://github.com/dotnet/winforms/issues/11328")]
     [WinFormsFact]
     [SkipOnArchitecture(TestArchitectures.X86 | TestArchitectures.X64,

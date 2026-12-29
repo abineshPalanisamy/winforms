@@ -2652,17 +2652,13 @@ public partial class ListView : Control
                     // If OwnerDraw is true, fire the onDrawItem event.
                     if (OwnerDraw)
                     {
-                        ListViewItemStates eventItemState = GetEventState(
-                                                        itemIndex,
-                                                        (ListViewItemStates)nmcd->nmcd.uItemState);
-
                         using Graphics g = nmcd->nmcd.hdc.CreateGraphics();
                         DrawListViewItemEventArgs e = new(
                             g,
                             Items[(int)nmcd->nmcd.dwItemSpec],
                             itemBounds,
                             (int)nmcd->nmcd.dwItemSpec,
-                            eventItemState);
+                            GetOwnerDrawItemState(itemIndex, nmcd->nmcd.uItemState));
 
                         OnDrawItem(e);
 
@@ -2746,10 +2742,6 @@ public partial class ListView : Control
 
                             if (ClientRectangle.IntersectsWith(subItemBounds))
                             {
-                                ListViewItemStates eventItemState = GetEventState(
-                                                        itemIndex,
-                                                        (ListViewItemStates)nmcd->nmcd.uItemState);
-
                                 e = new DrawListViewSubItemEventArgs(
                                     g,
                                     subItemBounds,
@@ -2758,7 +2750,7 @@ public partial class ListView : Control
                                     itemIndex,
                                     nmcd->iSubItem,
                                     _columnHeaders![nmcd->iSubItem],
-                                    eventItemState);
+                                    GetOwnerDrawItemState(itemIndex, nmcd->nmcd.uItemState));
                                 OnDrawSubItem(e);
 
                                 // the customer still wants to draw the default.
@@ -2952,19 +2944,18 @@ public partial class ListView : Control
         }
     }
 
-    private ListViewItemStates GetEventState(int itemIndex, ListViewItemStates nativeState)
+    private ListViewItemStates GetOwnerDrawItemState(
+        int itemIndex,
+        NMCUSTOMDRAW_DRAW_STATE_FLAGS customDrawState)
     {
-        // PERF: Only pay for native state query when native claims Selected.
-        if ((nativeState & ListViewItemStates.Selected) != 0)
+        if ((customDrawState & NMCUSTOMDRAW_DRAW_STATE_FLAGS.CDIS_SELECTED) != 0
+            && (GetItemState(itemIndex, LIST_VIEW_ITEM_STATE_FLAGS.LVIS_SELECTED)
+                & LIST_VIEW_ITEM_STATE_FLAGS.LVIS_SELECTED) == 0)
         {
-            LIST_VIEW_ITEM_STATE_FLAGS realState = GetItemState(itemIndex);
-            if ((realState & LIST_VIEW_ITEM_STATE_FLAGS.LVIS_SELECTED) == 0)
-            {
-                nativeState &= ~ListViewItemStates.Selected;
-            }
+            customDrawState &= ~NMCUSTOMDRAW_DRAW_STATE_FLAGS.CDIS_SELECTED;
         }
 
-        return nativeState;
+        return (ListViewItemStates)customDrawState;
     }
 
     private static void DeleteFileName(string? fileName)
