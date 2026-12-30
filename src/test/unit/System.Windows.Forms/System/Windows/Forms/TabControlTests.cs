@@ -5797,22 +5797,7 @@ public class TabControlTests
         exception.Should().BeNull();
     }
 
-    // Regression test for https://github.com/dotnet/winforms/issues/14056:
-    // TabControl's dark-mode theme application (ApplyDarkModeOnDemand) themes the control's own
-    // native window with "DarkMode::FileExplorerBannerContainer" so the tab strip background is
-    // dark, but the native tab common control (SysTabControl32) does not send NM_CUSTOMDRAW
-    // notifications for its items under visual styles, so there is no supported way to restore
-    // native hot-track (hover) drawing for tab headers in Dark Mode. TabControl now tracks the
-    // hot tab itself (see OnMouseMove/OnMouseLeave) and paints a highlight for it after each
-    // native repaint (see the WM_PAINT handling in WndProc / DrawHotTabHighlight).
-    //
-    // Actually exercising the rendered hover highlight requires a human to observe pixels and
-    // cannot be asserted deterministically in a unit test; that has been manually verified. This
-    // test instead guards against exceptions/regressions in the handle-creation code path that
-    // invokes ApplyDarkModeOnDemand() while Dark Mode is enabled. It is isolated in a remote
-    // process (mirroring Application_SetColorMode_PlausibilityTests in ApplicationTests.cs) so
-    // that enabling Dark Mode does not leak into other tests running in the same test host
-    // process.
+    // Isolate the process-wide color mode from other tests.
 #pragma warning disable SYSLIB5002 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
 
     [Fact]
@@ -5843,62 +5828,124 @@ public class TabControlTests
         Assert.Equal(RemoteExecutor.SuccessExitCode, handle.ExitCode);
     }
 
-    // Regression test for the hover-highlight portion of https://github.com/dotnet/winforms/issues/14056.
-    // Verifies that, in Dark Mode, moving the mouse over a tab header updates the internal hot-tab
-    // index (the state that DrawHotTabHighlight relies on to know which tab to highlight), that
-    // leaving the control resets it, and that forcing a repaint while a tab is tracked as hot
-    // (exercising the WM_PAINT -> DrawHotTabHighlight code path end-to-end) does not throw. Full
-    // pixel-level verification that the highlight is actually visible remains a manual/visual
-    // check (performed and confirmed for this fix).
     [Fact]
-    public void TabControl_OnMouseMove_DarkMode_TracksHotTabIndexAndDoesNotThrow()
+    public void TabControl_WmPaint_DarkMode_HighlightFollowsPointerAndLayout()
     {
         using RemoteInvokeHandle handle = RemoteExecutor.Invoke(() =>
         {
             if (SystemInformation.HighContrast)
             {
-                // We don't run this test in HighContrast mode.
                 return;
             }
 
             Application.SetColorMode(SystemColorMode.Dark);
+            Application.EnableVisualStyles();
 
-            using Form form = new();
-            using TabControl control = new();
-            using TabPage page1 = new("Tab 1");
-            using TabPage page2 = new("Tab 2");
-            control.TabPages.Add(page1);
-            control.TabPages.Add(page2);
+            using Form form = new() { ClientSize = new Size(800, 100) };
+            using TabControl control = new() { Size = new Size(800, 100), Padding = new Point(18, 3) };
+            using TabPage selected = new("Selected");
+            using TabPage first = new("First");
+            using TabPage second = new("Second");
+            using TabPage inserted = new(new string('W', 24));
+            control.TabPages.AddRange([selected, first, second]);
             form.Controls.Add(control);
             form.Show();
+            control.SelectedTab = selected;
 
             dynamic accessor = control.TestAccessor.Dynamic;
+            Point firstPoint = GetTabHeaderSamplePoint(control.GetTabRect(1));
+            Point secondPoint = GetTabHeaderSamplePoint(control.GetTabRect(2));
+            (Color firstBaseline, Color secondBaseline) = PaintTabHeaderPixels(control, firstPoint, secondPoint);
 
-            // No tab should be tracked as hot before any mouse movement.
-            Assert.Equal(-1, (int)accessor._hotTabIndex);
+            MovePointer(firstPoint);
+            (Color firstHovered, Color secondUnchanged) = PaintTabHeaderPixels(control, firstPoint, secondPoint);
+            Assert.NotEqual(firstBaseline, firstHovered);
+            Assert.Equal(secondBaseline, secondUnchanged);
 
-            Rectangle tab0Rect = control.GetTabRect(0);
-            Point insideTab0 = new(tab0Rect.X + 2, tab0Rect.Y + 2);
+            MovePointer(secondPoint);
+            (Color firstCleared, Color secondHovered) = PaintTabHeaderPixels(control, firstPoint, secondPoint);
+            Assert.Equal(firstBaseline, firstCleared);
+            Assert.NotEqual(secondBaseline, secondHovered);
 
-            Action moveOverTab0 = () =>
-                accessor.OnMouseMove(new MouseEventArgs(MouseButtons.None, 0, insideTab0.X, insideTab0.Y, 0));
-            moveOverTab0.Should().NotThrow();
-            Assert.Equal(0, (int)accessor._hotTabIndex);
+            accessor.OnMouseLeave(EventArgs.Empty);
+            Assert.Equal((firstBaseline, secondBaseline), PaintTabHeaderPixels(control, firstPoint, secondPoint));
 
-            // Force a repaint while a tab is tracked as hot, to exercise the WM_PAINT ->
-            // DrawHotTabHighlight code path end-to-end without throwing.
-            Action refresh = control.Refresh;
-            refresh.Should().NotThrow();
+            MovePointer(secondPoint);
+            control.TabPages.Insert(1, inserted);
+            Rectangle insertedBounds = control.GetTabRect(1);
+            Assert.True(insertedBounds.Contains(secondPoint));
+            Point insertedPoint = GetTabHeaderSamplePoint(insertedBounds);
+            Point staleIndexPoint = GetTabHeaderSamplePoint(control.GetTabRect(2));
+            (Color insertedHovered, Color staleIndexUnchanged) = PaintTabHeaderPixels(control, insertedPoint, staleIndexPoint);
 
-            Action leave = () => accessor.OnMouseLeave(EventArgs.Empty);
-            leave.Should().NotThrow();
-            Assert.Equal(-1, (int)accessor._hotTabIndex);
+            accessor.OnMouseLeave(EventArgs.Empty);
+            (Color insertedBaseline, Color staleIndexBaseline) = PaintTabHeaderPixels(control, insertedPoint, staleIndexPoint);
+            Assert.NotEqual(insertedBaseline, insertedHovered);
+            Assert.Equal(staleIndexBaseline, staleIndexUnchanged);
+
+            void MovePointer(Point point) =>
+                accessor.OnMouseMove(new MouseEventArgs(MouseButtons.None, 0, point.X, point.Y, 0));
+        });
+
+        Assert.Equal(RemoteExecutor.SuccessExitCode, handle.ExitCode);
+    }
+
+    [Fact]
+    public void TabControl_WmPaint_DarkMode_DoesNotHighlightOwnerDrawnTab()
+    {
+        using RemoteInvokeHandle handle = RemoteExecutor.Invoke(() =>
+        {
+            if (SystemInformation.HighContrast)
+            {
+                return;
+            }
+
+            Application.SetColorMode(SystemColorMode.Dark);
+            Application.EnableVisualStyles();
+
+            using Form form = new();
+            using TabControl control = new() { DrawMode = TabDrawMode.OwnerDrawFixed };
+            using TabPage selected = new("Selected");
+            using TabPage ownerDrawn = new("Owner drawn");
+            control.TabPages.AddRange([selected, ownerDrawn]);
+            control.DrawItem += (_, e) => e.Graphics.FillRectangle(Brushes.DarkBlue, e.Bounds);
+            form.Controls.Add(control);
+            form.Show();
+            control.SelectedTab = selected;
+
+            Point point = GetTabHeaderSamplePoint(control.GetTabRect(1));
+            dynamic accessor = control.TestAccessor.Dynamic;
+            accessor.OnMouseMove(new MouseEventArgs(MouseButtons.None, 0, point.X, point.Y, 0));
+
+            (Color pixel, _) = PaintTabHeaderPixels(control, point, point);
+            Assert.Equal(Color.DarkBlue.ToArgb(), pixel.ToArgb());
         });
 
         Assert.Equal(RemoteExecutor.SuccessExitCode, handle.ExitCode);
     }
 
 #pragma warning restore SYSLIB5002
+
+    private static Point GetTabHeaderSamplePoint(Rectangle bounds) =>
+        new(bounds.Right - Math.Min(bounds.Width / 4, 8), bounds.Top + bounds.Height / 2);
+
+    private static (Color First, Color Second) PaintTabHeaderPixels(TabControl control, Point first, Point second)
+    {
+        using Bitmap bitmap = new(control.ClientSize.Width, control.ClientSize.Height);
+        using Graphics graphics = Graphics.FromImage(bitmap);
+        graphics.Clear(Color.Black);
+        IntPtr hdc = graphics.GetHdc();
+        try
+        {
+            PInvokeCore.SendMessage(control, PInvokeCore.WM_PAINT, (WPARAM)(nuint)hdc);
+        }
+        finally
+        {
+            graphics.ReleaseHdc(hdc);
+        }
+
+        return (bitmap.GetPixel(first.X, first.Y), bitmap.GetPixel(second.X, second.Y));
+    }
 
     private class SubTabPage : TabPage
     {
