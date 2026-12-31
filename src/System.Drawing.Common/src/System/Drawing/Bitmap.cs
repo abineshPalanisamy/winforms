@@ -10,6 +10,7 @@ using System.IO;
 using System.Private.Windows.Graphics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
+using Windows.Win32.System.Com;
 
 namespace System.Drawing;
 
@@ -44,16 +45,16 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
         }
 
         ValidateImage((GpImage*)bitmap);
+        SetNativeImage((GpImage*)bitmap);
 
-        //// GDI+ loads some 32-bpp BMP files as Format32bppRgb and ignores the alpha byte.
-        //// Preserve BMP alpha only for the non-ICM path to avoid bypassing color management.
-        if (!useIcm && TryCreateBitmapFromBmpWithAlpha(filename, out GpBitmap* bitmapWithAlpha))
+        // GDI+ loads some 32-bpp BMP files as Format32bppRgb and ignores the alpha byte.
+        // Preserve BMP alpha only for the non-ICM path to avoid bypassing color management.
+        if (!useIcm && TryCreateBitmapFromBmpWithAlpha(filename, bitmap, out GpBitmap* bitmapWithAlpha))
         {
+            SetNativeImage((GpImage*)bitmapWithAlpha);
             PInvokeGdiPlus.GdipDisposeImage((GpImage*)bitmap);
-            bitmap = bitmapWithAlpha;
         }
 
-        SetNativeImage((GpImage*)bitmap);
         GetAnimatedGifRawData(this, filename, dataStream: null);
     }
 
@@ -64,7 +65,8 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
     public Bitmap(Stream stream, bool useIcm)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        using var iStream = stream.ToIStream(makeSeekable: true);
+        ComManagedStream managedStream = new(stream, makeSeekable: true);
+        using var iStream = ComHelpers.GetComScope<IStream>(managedStream);
 
         GpBitmap* bitmap = null;
         Status status = useIcm
@@ -74,6 +76,14 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
 
         ValidateImage((GpImage*)bitmap);
         SetNativeImage((GpImage*)bitmap);
+
+        // Use the adapter's stream: nonseekable caller streams have already been copied and consumed.
+        if (!useIcm && TryCreateBitmapFromBmpWithAlpha(managedStream.GetDataStream(), bitmap, out GpBitmap* bitmapWithAlpha))
+        {
+            SetNativeImage((GpImage*)bitmapWithAlpha);
+            PInvokeGdiPlus.GdipDisposeImage((GpImage*)bitmap);
+        }
+
         GetAnimatedGifRawData(this, filename: null, stream);
     }
 
@@ -526,20 +536,14 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
     }
 #endif
 
-    private static bool TryCreateBitmapFromBmpWithAlpha(string filename, out GpBitmap* bitmap)
+    private static bool TryCreateBitmapFromBmpWithAlpha(string filename, GpBitmap* original, out GpBitmap* bitmap)
     {
         bitmap = null;
 
-        if (!Path.GetExtension(filename).Equals(".bmp", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        byte[] bytes;
-
         try
         {
-            bytes = File.ReadAllBytes(filename);
+            using FileStream stream = File.OpenRead(filename);
+            return TryCreateBitmapFromBmpWithAlpha(stream, original, out bitmap);
         }
         catch (IOException)
         {
@@ -547,6 +551,49 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
         }
         catch (UnauthorizedAccessException)
         {
+            return false;
+        }
+    }
+
+    private static bool TryCreateBitmapFromBmpWithAlpha(Stream stream, GpBitmap* original, out GpBitmap* bitmap)
+    {
+        bitmap = null;
+
+        // Do not reparse formats which already have alpha or cannot be a 32-bpp BI_RGB bitmap.
+        int pixelFormat;
+        Guid rawFormat;
+        if (PInvokeGdiPlus.GdipGetImagePixelFormat((GpImage*)original, &pixelFormat) != Status.Ok
+            || pixelFormat != (int)PixelFormat.Format32bppRgb
+            || PInvokeGdiPlus.GdipGetImageRawFormat((GpImage*)original, &rawFormat) != Status.Ok
+            || rawFormat != ImageFormat.Bmp.Guid)
+        {
+            return false;
+        }
+
+        byte[] bytes;
+        try
+        {
+            long position = stream.Position;
+            try
+            {
+                // GDI+ uses absolute seeks, not a view starting at the caller's initial position.
+                stream.Position = 0;
+                if (stream.Length > int.MaxValue)
+                {
+                    return false;
+                }
+
+                bytes = new byte[(int)stream.Length];
+                stream.ReadExactly(bytes);
+            }
+            finally
+            {
+                stream.Position = position;
+            }
+        }
+        catch (Exception e) when (e is IOException or NotSupportedException or ObjectDisposedException or UnauthorizedAccessException)
+        {
+            // This is an optional correction after a successful native decode.
             return false;
         }
 
@@ -565,7 +612,7 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
         int dibHeaderSize = ReadInt32LittleEndian(bytes, 14);
 
         // Supports BITMAPINFOHEADER and newer DIB headers.
-        if (dibHeaderSize < 40)
+        if (dibHeaderSize < 40 || dibHeaderSize > bytes.Length - 14)
         {
             return false;
         }
@@ -613,7 +660,7 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
 
         long pixelDataEnd = (long)pixelOffset + imageSize;
 
-        if (pixelOffset < 0 || pixelOffset > bytes.Length || pixelDataEnd > bytes.Length)
+        if (pixelOffset < 14L + dibHeaderSize || pixelOffset > bytes.Length || pixelDataEnd > bytes.Length)
         {
             return false;
         }
@@ -623,80 +670,99 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
             return false;
         }
 
-        GpBitmap* targetBitmap;
-
-        Status status = PInvokeGdiPlus.GdipCreateBitmapFromScan0(
-            width,
-            height,
-            0,
-            (int)PixelFormat.Format32bppArgb,
-            null,
-            &targetBitmap);
-
+        // Clone the decoded image so resolution, raw format, and other metadata survive the correction.
+        // Creating a fresh scan0 bitmap would turn RawFormat into MemoryBmp (and change Save's encoder).
+        GpImage* targetImage;
+        Status status = PInvokeGdiPlus.GdipCloneImage((GpImage*)original, &targetImage);
         if (status != Status.Ok)
         {
             return false;
         }
 
-        GdiPlus.BitmapData bitmapData = default;
-
-        Rect rect = new()
-        {
-            X = 0,
-            Y = 0,
-            Width = width,
-            Height = height
-        };
-
-        status = PInvokeGdiPlus.GdipBitmapLockBits(
-            ref *targetBitmap,
-            in rect,
-            (uint)ImageLockMode.WriteOnly,
-            (int)PixelFormat.Format32bppArgb,
-            ref bitmapData);
-
-        if (status != Status.Ok)
-        {
-            PInvokeGdiPlus.GdipDisposeImage((GpImage*)targetBitmap);
-            return false;
-        }
-
+        GpBitmap* targetBitmap = (GpBitmap*)targetImage;
         try
         {
-            int destinationStride = Math.Abs(bitmapData.Stride);
-
-            if (destinationStride < sourceStride)
+            status = PInvokeGdiPlus.GdipBitmapConvertFormat(
+                targetBitmap,
+                (int)PixelFormat.Format32bppArgb,
+                GdiPlus.DitherType.DitherTypeNone,
+                GdiPlus.PaletteType.PaletteTypeCustom,
+                null,
+                0);
+            if (status != Status.Ok)
             {
                 return false;
             }
 
-            fixed (byte* sourceBase = bytes)
+            GdiPlus.BitmapData bitmapData = default;
+            Rect rect = new()
             {
-                byte* sourcePixels = sourceBase + pixelOffset;
-                byte* destinationPixels = (byte*)bitmapData.Scan0;
+                X = 0,
+                Y = 0,
+                Width = width,
+                Height = height
+            };
 
-                for (int y = 0; y < height; y++)
+            status = PInvokeGdiPlus.GdipBitmapLockBits(
+                ref *targetBitmap,
+                in rect,
+                (uint)ImageLockMode.WriteOnly,
+                (int)PixelFormat.Format32bppArgb,
+                ref bitmapData);
+
+            if (status != Status.Ok)
+            {
+                return false;
+            }
+
+            try
+            {
+                int destinationStride = Math.Abs(bitmapData.Stride);
+                if (destinationStride < sourceStride)
                 {
-                    int sourceY = topDown ? y : height - 1 - y;
+                    return false;
+                }
 
-                    byte* sourceRow = sourcePixels + sourceY * sourceStride;
-                    byte* destinationRow = destinationPixels + y * bitmapData.Stride;
+                fixed (byte* sourceBase = bytes)
+                {
+                    byte* sourcePixels = sourceBase + pixelOffset;
+                    byte* destinationPixels = (byte*)bitmapData.Scan0;
 
-                    Buffer.MemoryCopy(
-                        sourceRow,
-                        destinationRow,
-                        destinationStride,
-                        sourceStride);
+                    for (int y = 0; y < height; y++)
+                    {
+                        int sourceY = topDown ? y : height - 1 - y;
+
+                        byte* sourceRow = sourcePixels + sourceY * sourceStride;
+                        byte* destinationRow = destinationPixels + y * bitmapData.Stride;
+
+                        Buffer.MemoryCopy(
+                            sourceRow,
+                            destinationRow,
+                            destinationStride,
+                            sourceStride);
+                    }
                 }
             }
+            finally
+            {
+                status = PInvokeGdiPlus.GdipBitmapUnlockBits(ref *targetBitmap, ref bitmapData);
+            }
+
+            if (status != Status.Ok)
+            {
+                return false;
+            }
+
+            bitmap = targetBitmap;
+            return true;
         }
         finally
         {
-            PInvokeGdiPlus.GdipBitmapUnlockBits(ref *targetBitmap, ref bitmapData);
+            if (bitmap is null)
+            {
+                PInvokeGdiPlus.GdipDisposeImage((GpImage*)targetBitmap);
+            }
         }
-
-        bitmap = targetBitmap;
-        return true;
     }
 
     private static bool HasMeaningfulAlpha(
@@ -706,6 +772,8 @@ public sealed unsafe class Bitmap : Image, IPointer<GpBitmap>, IBitmap
         int height,
         int stride)
     {
+        // In legacy BI_RGB files the high byte is reserved and commonly zero, not transparency.
+        // Keep uniformly zero (and uniformly opaque) data on the native decoding path.
         bool hasTransparentPixel = false;
         bool hasOpaquePixel = false;
 

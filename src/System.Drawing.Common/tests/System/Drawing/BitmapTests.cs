@@ -75,6 +75,294 @@ public class BitmapTests : FileCleanupTestBase
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Ctor_BmpAlpha_File_PreservesPixels(bool topDown, bool useIcm)
+    {
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, CreateAlphaBmp(topDown));
+        using Bitmap bitmap = new(path, useIcm);
+
+        AssertAlphaBmp(bitmap, preserveAlpha: !useIcm);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 255)]
+    [InlineData(true, 0)]
+    [InlineData(true, 255)]
+    public void Ctor_BmpAlpha_UniformReservedBytes_RemainOpaque(bool fromStream, byte alpha)
+    {
+        byte[] bytes = CreateAlphaBmp();
+        for (int i = 57; i < bytes.Length; i += 4)
+        {
+            bytes[i] = alpha;
+        }
+
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, bytes);
+        using MemoryStream stream = new(bytes);
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        AssertAlphaBmp(bitmap, preserveAlpha: false);
+        Assert.Equal(PixelFormat.Format32bppRgb, bitmap.PixelFormat);
+        Assert.Equal(ImageFormat.Bmp, bitmap.RawFormat);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public void Ctor_BmpAlpha_Stream_PreservesPixels(bool topDown, bool canSeek, bool useIcm)
+    {
+        byte[] prefix = canSeek ? [] : "Prefix"u8.ToArray();
+        using MemoryStream source = new([.. prefix, .. CreateAlphaBmp(topDown)]);
+        // GDI+ seeks to the beginning for seekable input. Nonseekable input starts at its current position.
+        source.Position = canSeek ? 11 : prefix.Length;
+        using Stream stream = canSeek ? new TestStream(source) : new NonSeekablePositionThrowingStream(source);
+        using Bitmap bitmap = new(stream, useIcm);
+
+        AssertAlphaBmp(bitmap, preserveAlpha: !useIcm);
+        Assert.True(source.CanRead);
+    }
+
+    [Fact]
+    public void Ctor_BmpAlpha_Stream_DoesNotChangeNativeFinalPosition()
+    {
+        byte[] bytes = CreateAlphaBmp();
+        using MemoryStream expectedStream = new(bytes);
+        using Bitmap native = new(expectedStream, useIcm: true);
+        using MemoryStream stream = new(bytes);
+        using Bitmap bitmap = new(stream);
+
+        Assert.Equal(expectedStream.Position, stream.Position);
+        AssertAlphaBmp(bitmap, preserveAlpha: true);
+    }
+
+    [Fact]
+    public void Ctor_BmpAlpha_SeekableStream_DoesNotTreatCurrentPositionAsOrigin()
+    {
+        byte[] prefix = "Prefix"u8.ToArray();
+        using MemoryStream stream = new([.. prefix, .. CreateAlphaBmp()]);
+        stream.Position = prefix.Length;
+
+        AssertExtensions.Throws<ArgumentException>(null, () => new Bitmap(stream));
+    }
+
+    [Fact]
+    public void Ctor_BmpAlpha_Stream_CopiesPixelData()
+    {
+        Bitmap bitmap;
+        using (MemoryStream stream = new(CreateAlphaBmp()))
+        {
+            bitmap = new(stream);
+        }
+
+        using (bitmap)
+        {
+            AssertAlphaBmp(bitmap, preserveAlpha: true);
+            Assert.Equal(ImageFormat.Bmp, bitmap.RawFormat);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ctor_BmpAlpha_PreservesResolution(bool fromStream)
+    {
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, CreateAlphaBmp());
+        using Bitmap native = new(path, useIcm: true);
+        using MemoryStream stream = new(CreateAlphaBmp());
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        Assert.Equal(native.HorizontalResolution, bitmap.HorizontalResolution);
+        Assert.Equal(native.VerticalResolution, bitmap.VerticalResolution);
+    }
+
+    [Fact]
+    public void Ctor_BmpAlpha_File_DetectsFormatWithoutExtension()
+    {
+        string path = GetTestFilePath();
+        File.WriteAllBytes(path, CreateAlphaBmp());
+        using Bitmap bitmap = new(path);
+
+        AssertAlphaBmp(bitmap, preserveAlpha: true);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Ctor_BmpAlpha_BinaryOrUniformPartialAlpha_PreservesPixels(bool fromStream, bool binaryAlpha)
+    {
+        byte[] bytes = CreateAlphaBmp();
+        for (int i = 57; i < bytes.Length; i += 4)
+        {
+            bytes[i] = binaryAlpha ? (bytes[i] == 0 ? (byte)0 : (byte)255) : (byte)128;
+        }
+
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, bytes);
+        using MemoryStream stream = new(bytes);
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        Assert.Equal(PixelFormat.Format32bppArgb, bitmap.PixelFormat);
+        for (int y = 0; y < 2; y++)
+        {
+            for (int x = 0; x < 2; x++)
+            {
+                Assert.Equal(bytes[54 + ((1 - y) * 2 + x) * 4 + 3], bitmap.GetPixel(x, y).A);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ctor_BmpAlpha_Bitfields_UsesNativeDecoder(bool fromStream)
+    {
+        byte[] rgbBytes = CreateAlphaBmp();
+        byte[] bytes = [.. rgbBytes[..54], .. new byte[12], .. rgbBytes[54..]];
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(2), bytes.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(10), 66);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(30), 3);
+        // Swap the red and blue masks: treating the data as ordinary BGRA would reverse these channels.
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(54), 0x000000FF);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(58), 0x0000FF00);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(62), 0x00FF0000);
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, bytes);
+        using Bitmap native = new(path, useIcm: true);
+        using MemoryStream stream = new(bytes);
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        AssertSamePixels(native, bitmap);
+        Assert.Equal(native.PixelFormat, bitmap.PixelFormat);
+        Assert.Equal(ImageFormat.Bmp, bitmap.RawFormat);
+        Assert.Equal(Color.Blue.ToArgb(), bitmap.GetPixel(0, 0).ToArgb());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ctor_BmpAlpha_PreservesRawFormat(bool fromStream)
+    {
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, CreateAlphaBmp());
+        using MemoryStream stream = new(CreateAlphaBmp());
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        Assert.Equal(ImageFormat.Bmp, bitmap.RawFormat);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ctor_BmpAlpha_PreservesDefaultSaveFormat(bool fromStream)
+    {
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, CreateAlphaBmp());
+        using MemoryStream stream = new(CreateAlphaBmp());
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+        string output = GetTestFilePath() + ".bmp";
+        bitmap.Save(output);
+
+        Assert.Equal("BM"u8.ToArray(), File.ReadAllBytes(output)[..2]);
+    }
+
+    [Theory]
+    [InlineData(14, 1000)]
+    [InlineData(18, int.MaxValue)]
+    [InlineData(22, int.MinValue)]
+    public void Ctor_BmpAlpha_InvalidHeader_ThrowsArgumentException(int offset, int value)
+    {
+        byte[] bytes = CreateAlphaBmp();
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offset), value);
+        using MemoryStream stream = new(bytes);
+        AssertExtensions.Throws<ArgumentException>(null, () => new Bitmap(stream));
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, bytes);
+        AssertExtensions.Throws<ArgumentException>(null, () => new Bitmap(path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Ctor_BmpAlpha_PixelDataOverlapsHeader_UsesNativeDecoder(bool fromStream)
+    {
+        byte[] bytes = CreateAlphaBmp();
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(10), 42);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(50), 0x7F000000);
+        string path = GetTestFilePath() + ".bmp";
+        File.WriteAllBytes(path, bytes);
+        using Bitmap native = new(path, useIcm: true);
+        using MemoryStream stream = new(bytes);
+        using Bitmap bitmap = fromStream ? new(stream) : new(path);
+
+        AssertSamePixels(native, bitmap);
+        Assert.Equal(native.PixelFormat, bitmap.PixelFormat);
+        Assert.Equal(ImageFormat.Bmp, bitmap.RawFormat);
+    }
+
+    // The pixel array starts at exactly 14 + 40 bytes. Writing header fields by offset prevents an
+    // accidental extra DWORD in the fixture from being mistaken for the first pixel.
+    private static byte[] CreateAlphaBmp(bool topDown = false)
+    {
+        const int PixelOffset = 54;
+        byte[] bytes = new byte[PixelOffset + 16];
+        bytes[0] = (byte)'B';
+        bytes[1] = (byte)'M';
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(2), bytes.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(10), PixelOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(14), 40);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(18), 2);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(22), topDown ? -2 : 2);
+        BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(26), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(28), 32);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(34), 16);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(38), 3780);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(42), 7560);
+        Color[] pixels =
+        [
+            Color.FromArgb(0, 255, 0, 0), Color.FromArgb(128, 0, 255, 0),
+            Color.FromArgb(255, 0, 0, 255), Color.FromArgb(64, 255, 255, 0)
+        ];
+        for (int y = 0; y < 2; y++)
+        {
+            for (int x = 0; x < 2; x++)
+            {
+                int offset = PixelOffset + ((topDown ? y : 1 - y) * 2 + x) * 4;
+                Color pixel = pixels[y * 2 + x];
+                bytes[offset] = pixel.B;
+                bytes[offset + 1] = pixel.G;
+                bytes[offset + 2] = pixel.R;
+                bytes[offset + 3] = pixel.A;
+            }
+        }
+
+        Assert.Equal(PixelOffset + 2 * 2 * 4, bytes.Length);
+        return bytes;
+    }
+
+    private static void AssertAlphaBmp(Bitmap bitmap, bool preserveAlpha)
+    {
+        Assert.Equal(new Size(2, 2), bitmap.Size);
+        Assert.Equal(Color.FromArgb(preserveAlpha ? 0 : 255, 255, 0, 0).ToArgb(), bitmap.GetPixel(0, 0).ToArgb());
+        Assert.Equal(Color.FromArgb(preserveAlpha ? 128 : 255, 0, 255, 0).ToArgb(), bitmap.GetPixel(1, 0).ToArgb());
+        Assert.Equal(Color.Blue.ToArgb(), bitmap.GetPixel(0, 1).ToArgb());
+        Assert.Equal(Color.FromArgb(preserveAlpha ? 64 : 255, 255, 255, 0).ToArgb(), bitmap.GetPixel(1, 1).ToArgb());
+    }
+
+    [Theory]
     [InlineData("", "path")]
     [InlineData("\0", "path")]
     [InlineData("NoSuchPath", null)]
@@ -3709,6 +3997,21 @@ public class BitmapTests : FileCleanupTestBase
         {
             bitmap.UnlockBits(data);
         }
+    }
+
+    /// <summary>
+    ///  Models a nonseekable stream whose position and length cannot even be queried.
+    /// </summary>
+    private sealed class NonSeekablePositionThrowingStream(Stream stream) : TestStream(stream, canSeek: false)
+    {
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     }
 
     private class TestStream : Stream
